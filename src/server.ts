@@ -1,112 +1,162 @@
-import { readFileSync } from "fs";
-import { join, dirname } from "path";
-import { networkInterfaces } from "os";
-import type { ServerWebSocket } from "bun";
+import { Tunnel } from 'cloudflared';
+import { networkInterfaces } from 'node:os';
+import qrcode from 'qrcode-terminal';
+import type { ServerWebSocket } from 'bun';
 
-const PORT = 5500;
+const PORTA = 5500;
 
-interface WsData {
-  room: string | null;
-  role: "sender" | "receiver" | null;
+interface DadosWebSocket {
+  sala: string | null;
+  papel: 'emissor' | 'receptor' | null;
 }
 
-type Room = {
-  sender: ServerWebSocket<WsData> | null;
-  receiver: ServerWebSocket<WsData> | null;
+type Sala = {
+  emissor: ServerWebSocket<DadosWebSocket> | null;
+  receptor: ServerWebSocket<DadosWebSocket> | null;
 };
 
-const rooms = new Map<string, Room>();
+const salas = new Map<string, Sala>();
 
-function getPeer(room: Room, role: string): ServerWebSocket<WsData> | null {
-  return role === "sender" ? room.receiver : room.sender;
+function obterPar(sala: Sala, papel: string): ServerWebSocket<DadosWebSocket> | null {
+  return papel === 'emissor' ? sala.receptor : sala.emissor;
 }
 
-const nets = networkInterfaces();
-let localIp = "localhost";
-for (const iface of Object.values(nets)) {
-  if (!iface) continue;
-  for (const cfg of iface) {
-    if (cfg.family === "IPv4" && !cfg.internal) {
-      localIp = cfg.address;
-      break;
+function obterIpLocal(): string {
+  for (const interfaces of Object.values(networkInterfaces())) {
+    if (!interfaces) {
+      continue;
+    }
+    for (const configuracao of interfaces) {
+      if (configuracao.family === 'IPv4' && !configuracao.internal) {
+        return configuracao.address;
+      }
     }
   }
+  return 'localhost';
 }
 
-const networkUrl = `http://${localIp}:${PORT}`;
+const tiposMime: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+};
 
-const server = Bun.serve<WsData>({
-  port: PORT,
-  hostname: "0.0.0.0",
+const ipLocal = obterIpLocal();
+const pastaBase = Bun.fileURLToPath(new URL('.', import.meta.url));
 
-  fetch(req, server) {
-    const url = new URL(req.url);
+function servirArquivo(pathname: string): Response | null {
+  const caminho = pathname === '/' ? '/index.html' : pathname;
+  const extensao = caminho.substring(caminho.lastIndexOf('.'));
+  const tipo = tiposMime[extensao];
+  if (!tipo) {
+    return null;
+  }
 
-    if (url.pathname === "/ws") {
-      const upgraded = server.upgrade(req, { data: { room: null, role: null } });
-      if (!upgraded) return new Response("WebSocket upgrade failed", { status: 400 });
+  const arquivo = Bun.file(pastaBase + caminho.slice(1));
+  return new Response(arquivo, { headers: { 'Content-Type': tipo } });
+}
+
+Bun.serve<DadosWebSocket>({
+  port: PORTA,
+  hostname: '0.0.0.0',
+
+  fetch(request, server) {
+    const url = new URL(request.url);
+
+    if (url.pathname === '/ws') {
+      const atualizado = server.upgrade(request, { data: { sala: null, papel: null } });
+      if (!atualizado) {
+        return new Response('Falha no upgrade WebSocket', { status: 400 });
+      }
       return;
     }
 
-    if (url.pathname === "/" || url.pathname === "/index.html") {
-      const html = readFileSync(join(dirname(Bun.main), "index.html"), "utf-8");
-      return new Response(html, {
-        headers: { "Content-Type": "text/html; charset=utf-8" },
-      });
+    const resposta = servirArquivo(url.pathname);
+    if (resposta) {
+      return resposta;
     }
 
-    return new Response("Not Found", { status: 404 });
+    return new Response('Não encontrado', { status: 404 });
   },
 
   websocket: {
-    open(ws) {
-      ws.data = { room: null, role: null };
+    open(socket) {
+      socket.data = { sala: null, papel: null };
     },
 
-    message(ws, raw) {
-      const msg = JSON.parse(String(raw));
+    message(socket, dados) {
+      const texto = String(dados);
+      const mensagem = JSON.parse(texto);
 
-      if (msg.type === "join") {
-        ws.data.room = msg.room;
-        ws.data.role = msg.role;
-
-        if (!rooms.has(msg.room)) {
-          rooms.set(msg.room, { sender: null, receiver: null });
+      if (mensagem.type === 'join') {
+        const papel: string = mensagem.role;
+        if (papel !== 'emissor' && papel !== 'receptor') {
+          return;
         }
-        const room = rooms.get(msg.room)!;
-        room[msg.role as "sender" | "receiver"] = ws;
 
-        const peer = getPeer(room, msg.role);
-        if (peer) {
-          ws.send(JSON.stringify({ type: "peer-joined" }));
-          peer.send(JSON.stringify({ type: "peer-joined" }));
+        socket.data.sala = mensagem.room;
+        socket.data.papel = papel;
+
+        if (!salas.has(mensagem.room)) {
+          salas.set(mensagem.room, { emissor: null, receptor: null });
+        }
+        const sala = salas.get(mensagem.room)!;
+        sala[papel] = socket;
+
+        const par = obterPar(sala, papel);
+        if (par) {
+          socket.send(JSON.stringify({ type: 'peer-joined' }));
+          par.send(JSON.stringify({ type: 'peer-joined' }));
         }
         return;
       }
 
-      const { room: roomId, role } = ws.data;
-      if (!roomId || !role || !rooms.has(roomId)) return;
+      const { sala: idSala, papel } = socket.data;
+      if (!idSala || !papel || !salas.has(idSala)) {
+        return;
+      }
 
-      const room = rooms.get(roomId)!;
-      const peer = getPeer(room, role);
-      if (peer) peer.send(JSON.stringify(msg));
+      const sala = salas.get(idSala)!;
+      const par = obterPar(sala, papel);
+      if (par) {
+        par.send(texto);
+      }
     },
 
-    close(ws) {
-      const { room: roomId, role } = ws.data;
-      if (!roomId || !role || !rooms.has(roomId)) return;
+    close(socket) {
+      const { sala: idSala, papel } = socket.data;
+      if (!idSala || !papel || !salas.has(idSala)) {
+        return;
+      }
 
-      const room = rooms.get(roomId)!;
-      if (room[role] === ws) room[role] = null;
+      const sala = salas.get(idSala)!;
+      if (sala[papel] === socket) {
+        sala[papel] = null;
+      }
 
-      const peer = getPeer(room, role);
-      if (peer) peer.send(JSON.stringify({ type: "peer-left" }));
+      const par = obterPar(sala, papel);
+      if (par) {
+        par.send(JSON.stringify({ type: 'peer-left' }));
+      }
 
-      if (!room.sender && !room.receiver) rooms.delete(roomId);
+      if (!sala.emissor && !sala.receptor) {
+        salas.delete(idSala);
+      }
     },
   },
 });
 
-console.log("Servidor rodando em:");
-console.log(`  Local:  http://localhost:${PORT}`);
-console.log(`  Rede:   ${networkUrl}`);
+console.log('Servidor rodando em:');
+console.log(`  Local:  http://localhost:${PORTA}`);
+console.log(`  Rede:   http://${ipLocal}:${PORTA}`);
+
+const tunel = Tunnel.quick(`http://localhost:${PORTA}`);
+tunel.on('url', url => {
+  console.log(`  Tunnel: ${url}\n`);
+  qrcode.generate(url, { small: true }, (codigoQr: string) => console.log(codigoQr));
+});
+process.on('SIGINT', () => {
+  tunel.stop();
+  process.exit();
+});
